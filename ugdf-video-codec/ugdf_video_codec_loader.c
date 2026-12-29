@@ -93,6 +93,8 @@ typedef struct ugdf_probe_result_s {
 #if defined(_WIN32)
     bool              session_initialized;
     uint32_t          mf_startup_hr;
+    uint32_t          hw_h264_decoders;
+    uint32_t          hw_hevc_decoders;
 #elif defined(__linux__)
     unsigned int      avcodec_version;
 #endif
@@ -179,6 +181,8 @@ static void ugdf_emit_probe_json(const ugdf_probe_result_t *res, FILE *fp) {
 #if defined(_WIN32)
     fprintf(fp, "  \"sessionInitialized\": %s,\n", res->session_initialized ? "true" : "false");
     fprintf(fp, "  \"mfStartupHr\": \"0x%08lx\",\n", (unsigned long)res->mf_startup_hr);
+    fprintf(fp, "  \"hwH264Decoders\": %u,\n", (unsigned int)res->hw_h264_decoders);
+    fprintf(fp, "  \"hwHevcDecoders\": %u,\n", (unsigned int)res->hw_hevc_decoders);
 #elif defined(__linux__)
     fprintf(fp, "  \"avcodecVersion\": %u,\n", res->avcodec_version);
 #endif
@@ -247,6 +251,8 @@ static void ugdf_run_probe(ugdf_probe_result_t *res) {
     res->platform = "windows";
     res->session_initialized = false;
     res->mf_startup_hr = 0x80004005u; /* E_FAIL if MFStartup is not invoked */
+    res->hw_h264_decoders = 0u;
+    res->hw_hevc_decoders = 0u;
     res->library_count = 2u;
     ugdf_probe_symbols(&res->libraries[0], "mfplat.dll",
                        mfplat_libs, sizeof(mfplat_libs) / sizeof(mfplat_libs[0]),
@@ -256,38 +262,137 @@ static void ugdf_run_probe(ugdf_probe_result_t *res) {
                        mf_syms, sizeof(mf_syms) / sizeof(mf_syms[0]));
 
     if (res->libraries[0].loaded && res->libraries[0].symbols_found > 0u) {
+        typedef struct ugdf_mft_register_type_info_s {
+            GUID guidMajorType;
+            GUID guidSubtype;
+        } ugdf_mft_register_type_info_t;
+        typedef struct ugdf_iunk_vtbl_s {
+            void *query_interface;
+            void *add_ref;
+            ULONG (WINAPI *release)(void *self);
+        } ugdf_iunk_vtbl_t;
+        typedef struct ugdf_iunk_s {
+            const ugdf_iunk_vtbl_t *lpVtbl;
+        } ugdf_iunk_t;
+
         typedef HRESULT (WINAPI *ugdf_mfstartup_fn)(ULONG version, DWORD dwFlags);
         typedef HRESULT (WINAPI *ugdf_mfshutdown_fn)(void);
+        typedef HRESULT (WINAPI *ugdf_mftenumex_fn)(
+            GUID guidCategory,
+            UINT32 flags,
+            const ugdf_mft_register_type_info_t *pInputType,
+            const ugdf_mft_register_type_info_t *pOutputType,
+            void ***pppMFTActivate,
+            UINT32 *pcMFTActivate);
+        typedef void (WINAPI *ugdf_cotaskmemfree_fn)(void *pv);
+        typedef HRESULT (WINAPI *ugdf_coinitex_fn)(void *pvReserved, DWORD dwCoInit);
+        typedef void (WINAPI *ugdf_couninit_fn)(void);
+
+        static const GUID kMftCategoryVideoDecoder = {
+            0xd6c02d4bu, 0x6833u, 0x45b4u, { 0x97u, 0x1au, 0x05u, 0xa4u, 0xb0u, 0x4bu, 0xabu, 0x91u }
+        };
+        static const GUID kMfMediaTypeVideo = {
+            0x73646976u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xaau, 0x00u, 0x38u, 0x9bu, 0x71u }
+        };
+        static const GUID kMfVideoFormatH264 = {
+            0x34363248u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xaau, 0x00u, 0x38u, 0x9bu, 0x71u }
+        };
+        static const GUID kMfVideoFormatHevc = {
+            0x43564548u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xaau, 0x00u, 0x38u, 0x9bu, 0x71u }
+        };
+
         ugdf_dynlib_t mfplat = ugdf_lib_open(res->libraries[0].name);
+        ugdf_dynlib_t ole32 = ugdf_lib_open("ole32.dll");
         if (mfplat != NULL) {
             FARPROC raw_startup = ugdf_lib_get_symbol(mfplat, "MFStartup");
             FARPROC raw_shutdown = ugdf_lib_get_symbol(mfplat, "MFShutdown");
+            FARPROC raw_enum = ugdf_lib_get_symbol(mfplat, "MFTEnumEx");
+            FARPROC raw_free = ole32 != NULL ? ugdf_lib_get_symbol(ole32, "CoTaskMemFree") : NULL;
+            FARPROC raw_coinit = ole32 != NULL ? ugdf_lib_get_symbol(ole32, "CoInitializeEx") : NULL;
+            FARPROC raw_couninit = ole32 != NULL ? ugdf_lib_get_symbol(ole32, "CoUninitialize") : NULL;
+
             if (raw_startup != NULL && raw_shutdown != NULL) {
                 ugdf_mfstartup_fn mf_startup = NULL;
                 ugdf_mfshutdown_fn mf_shutdown = NULL;
-                if (sizeof(mf_startup) == sizeof(raw_startup) &&
-                    sizeof(mf_shutdown) == sizeof(raw_shutdown)) {
-                    memcpy(&mf_startup, &raw_startup, sizeof(mf_startup));
-                    memcpy(&mf_shutdown, &raw_shutdown, sizeof(mf_shutdown));
-                    HRESULT hr = mf_startup(0x00020070u /* MF_VERSION */, 1u /* MFSTARTUP_LITE */);
-                    res->mf_startup_hr = (uint32_t)hr;
-                    if (SUCCEEDED(hr)) {
-                        res->session_initialized = true;
-                        (void)mf_shutdown();
+                memcpy(&mf_startup, &raw_startup, sizeof(mf_startup));
+                memcpy(&mf_shutdown, &raw_shutdown, sizeof(mf_shutdown));
+
+                bool com_inited = false;
+                ugdf_couninit_fn co_uninit = NULL;
+                if (raw_coinit != NULL && raw_couninit != NULL) {
+                    ugdf_coinitex_fn co_init = NULL;
+                    memcpy(&co_init, &raw_coinit, sizeof(co_init));
+                    memcpy(&co_uninit, &raw_couninit, sizeof(co_uninit));
+                    if (SUCCEEDED(co_init(NULL, 0u /* COINIT_MULTITHREADED */))) {
+                        com_inited = true;
                     }
+                }
+
+                HRESULT hr = mf_startup(0x00020070u /* MF_VERSION */, 1u /* MFSTARTUP_LITE */);
+                res->mf_startup_hr = (uint32_t)hr;
+                if (SUCCEEDED(hr)) {
+                    res->session_initialized = true;
+                    if (raw_enum != NULL && raw_free != NULL) {
+                        ugdf_mftenumex_fn mft_enum = NULL;
+                        ugdf_cotaskmemfree_fn co_free = NULL;
+                        memcpy(&mft_enum, &raw_enum, sizeof(mft_enum));
+                        memcpy(&co_free, &raw_free, sizeof(co_free));
+
+                        const UINT32 hw_flags = 0x00000004u | 0x00000040u; /* MFT_ENUM_FLAG_HARDWARE | SORTANDFILTER */
+                        ugdf_mft_register_type_info_t h264_in = { kMfMediaTypeVideo, kMfVideoFormatH264 };
+                        ugdf_mft_register_type_info_t hevc_in = { kMfMediaTypeVideo, kMfVideoFormatHevc };
+                        void **acts = NULL;
+                        UINT32 cnt = 0u;
+
+                        if (SUCCEEDED(mft_enum(kMftCategoryVideoDecoder, hw_flags, &h264_in, NULL, &acts, &cnt))) {
+                            res->hw_h264_decoders = (uint32_t)cnt;
+                            if (acts != NULL) {
+                                for (UINT32 i = 0u; i < cnt; ++i) {
+                                    if (acts[i] != NULL) {
+                                        ugdf_iunk_t *unk = (ugdf_iunk_t *)acts[i];
+                                        (void)unk->lpVtbl->release(unk);
+                                    }
+                                }
+                                co_free(acts);
+                            }
+                        }
+
+                        acts = NULL;
+                        cnt = 0u;
+                        if (SUCCEEDED(mft_enum(kMftCategoryVideoDecoder, hw_flags, &hevc_in, NULL, &acts, &cnt))) {
+                            res->hw_hevc_decoders = (uint32_t)cnt;
+                            if (acts != NULL) {
+                                for (UINT32 i = 0u; i < cnt; ++i) {
+                                    if (acts[i] != NULL) {
+                                        ugdf_iunk_t *unk = (ugdf_iunk_t *)acts[i];
+                                        (void)unk->lpVtbl->release(unk);
+                                    }
+                                }
+                                co_free(acts);
+                            }
+                        }
+                    }
+                    (void)mf_shutdown();
+                }
+
+                if (com_inited && co_uninit != NULL) {
+                    co_uninit();
                 }
             }
             ugdf_lib_close(mfplat);
         }
+        ugdf_lib_close(ole32);
 
         res->backend = "media-foundation";
         res->backend_id = UGDF_BACKEND_MEDIAFOUNDATION;
         res->available = true;
         res->primary_library = res->libraries[0].name;
-        res->is_hardware_codec = false;
-        res->notes = res->session_initialized
-            ? "Verified Media Foundation runtime session via MFStartup(MF_VERSION, MFSTARTUP_LITE)/MFShutdown; hardware MFT activation is not verified without opening a live decoder session."
-            : "Probed Media Foundation runtime DLLs, but MFStartup session probe failed; hardware MFT activation is not verified.";
+        res->is_hardware_codec = (res->hw_h264_decoders > 0u || res->hw_hevc_decoders > 0u);
+        res->notes = res->is_hardware_codec
+            ? "Verified live Media Foundation hardware video decoder MFTs via MFStartup + MFTEnumEx(MFT_ENUM_FLAG_HARDWARE)."
+            : (res->session_initialized
+                ? "Verified Media Foundation runtime session via MFStartup/MFShutdown; zero hardware H.264/HEVC MFTs enumerated."
+                : "Probed Media Foundation runtime DLLs, but MFStartup session probe failed.");
     } else {
         res->notes = "Windows Media Foundation runtime (mfplat.dll) unavailable.";
     }

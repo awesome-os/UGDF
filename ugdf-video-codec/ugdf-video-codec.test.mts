@@ -26,6 +26,8 @@ interface ProbeOutput {
   isHardwareCodec: boolean;
   sessionInitialized?: boolean;
   mfStartupHr?: string;
+  hwH264Decoders?: number;
+  hwHevcDecoders?: number;
   avcodecVersion?: number;
   primaryLibrary: string | null;
   codecs: string[];
@@ -65,17 +67,26 @@ test("ugdf_video_codec_loader --selftest emits valid honest probe JSON", () => {
   assert.equal(typeof parsed.platform, "string");
   assert.equal(typeof parsed.backend, "string");
   assert.equal(typeof parsed.available, "boolean");
-  assert.equal(parsed.isHardwareCodec, false);
+  assert.equal(typeof parsed.isHardwareCodec, "boolean");
   assert.ok(Array.isArray(parsed.libraries));
   assert.equal(typeof parsed.notes, "string");
 
   if (parsed.platform === "windows") {
     assert.equal(typeof parsed.sessionInitialized, "boolean");
     assert.match(parsed.mfStartupHr ?? "", /^0x[0-9a-f]{8}$/i);
+    assert.equal(typeof parsed.hwH264Decoders, "number");
+    assert.equal(typeof parsed.hwHevcDecoders, "number");
+    assert.equal(
+      parsed.isHardwareCodec,
+      (parsed.hwH264Decoders ?? 0) > 0 || (parsed.hwHevcDecoders ?? 0) > 0,
+    );
   } else if (parsed.platform === "linux") {
+    assert.equal(parsed.isHardwareCodec, false);
     assert.equal(typeof parsed.avcodecVersion, "number");
     assert.ok(Number.isInteger(parsed.avcodecVersion));
     assert.ok((parsed.avcodecVersion ?? -1) >= 0);
+  } else {
+    assert.equal(parsed.isHardwareCodec, false);
   }
 
   if (!parsed.available) {
