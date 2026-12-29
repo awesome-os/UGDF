@@ -1,0 +1,12 @@
+{
+  "name": "@awesome-os/ugdf",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "UGDF/1.0 — Universal Graphics & Disaggregated Fabric wire ABI, pacing, and cross-OS video codec layer (zero Osmium dependencies).",
+  "scripts": {
+    "build:native": "node ugdf-video-codec/build-native.mts",
+    "test": "node --test ugdf-wire/*.test.mts ugdf-video-codec/*.test.mts"
+  }
+}

@@ -1,0 +1,6 @@
+*.exe
+*.dll
+*.lib
+*.so
+*.dylib
+ugdf-video-codec/ugdf_video_codec_loader
