@@ -12,4 +12,65 @@ permissions:
 
 jobs:
   triplet-release:
-    uses: awesome-os/.github/.github/workflows/capability-triplet-release.yml@main
+    name: Pack SemVer-Triplet & Publish Verified Release (SHA-256 repo)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    steps:
+      - name: Checkout UGDF (SHA-256)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Checkout awesome-os/buildchain
+        uses: actions/checkout@v7
+        with:
+          repository: awesome-os/buildchain
+          path: .buildchain
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Compute SemVer-Triplet & Pack OCI Layers
+        id: prebuilt
+        run: |
+          OUT=$(node scripts/build-prebuilt.mts --pack)
+          echo "$OUT"
+          TAG=$(node -e "console.log(JSON.parse(process.argv[1]).tag)" "$OUT")
+          VER=$(node -e "console.log(JSON.parse(process.argv[1]).version)" "$OUT")
+          SHA=$(node -e "console.log(JSON.parse(process.argv[1]).sha256)" "$OUT")
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Tests
+        run: npm test
+
+      - name: Auto-Commit SemVer-Triplet Manifest Sync
+        run: |
+          git config user.name "awesome-os-bot"
+          git config user.email "bot@awesome-os.dev"
+          if ! git diff --quiet -- package.json manifest.json prebuilt/manifest; then
+            git add package.json manifest.json prebuilt/manifest
+            git commit -m "chore(manifest): sync SemVer-Triplet ${{ steps.prebuilt.outputs.version }} [skip ci]"
+            git push origin HEAD:main
+          fi
+
+      - name: Publish Verified GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${{ steps.prebuilt.outputs.tag }}"
+          VER="${{ steps.prebuilt.outputs.version }}"
+          SHA="${{ steps.prebuilt.outputs.sha256 }}"
+          ASSETS=(prebuilt/manifest dist/oci-image-manifest.json dist/SHA256SUMS.txt dist/*.oci.json)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --title "awesome-os/UGDF $TAG" \
+              --notes "Verified Awesome-OS UGDF/1.0 SemVer-Triplet OCI-CAS release (\`$VER\`, SHA-256 \`$SHA\`)."
+          fi
