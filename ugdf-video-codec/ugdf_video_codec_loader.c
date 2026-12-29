@@ -24,8 +24,11 @@
   static ugdf_dynlib_t ugdf_lib_open(const char *path) {
       return LoadLibraryA(path);
   }
+  static FARPROC ugdf_lib_get_symbol(ugdf_dynlib_t lib, const char *name) {
+      return lib != NULL ? GetProcAddress(lib, name) : NULL;
+  }
   static bool ugdf_lib_has_symbol(ugdf_dynlib_t lib, const char *name) {
-      return lib != NULL && GetProcAddress(lib, name) != NULL;
+      return ugdf_lib_get_symbol(lib, name) != NULL;
   }
   static void ugdf_lib_close(ugdf_dynlib_t lib) {
       if (lib != NULL) {
@@ -38,8 +41,11 @@
   static ugdf_dynlib_t ugdf_lib_open(const char *path) {
       return dlopen(path, RTLD_LAZY | RTLD_LOCAL);
   }
+  static void *ugdf_lib_get_symbol(ugdf_dynlib_t lib, const char *name) {
+      return lib != NULL ? dlsym(lib, name) : NULL;
+  }
   static bool ugdf_lib_has_symbol(ugdf_dynlib_t lib, const char *name) {
-      return lib != NULL && dlsym(lib, name) != NULL;
+      return ugdf_lib_get_symbol(lib, name) != NULL;
   }
   static void ugdf_lib_close(ugdf_dynlib_t lib) {
       if (lib != NULL) {
@@ -84,6 +90,12 @@ typedef struct ugdf_probe_result_s {
     ugdf_codec_backend_t backend_id;
     bool              available;
     bool              is_hardware_codec;
+#if defined(_WIN32)
+    bool              session_initialized;
+    uint32_t          mf_startup_hr;
+#elif defined(__linux__)
+    unsigned int      avcodec_version;
+#endif
     const char       *primary_library;
     size_t            library_count;
     ugdf_lib_probe_t  libraries[UGDF_MAX_PROBED_LIBS];
@@ -164,6 +176,12 @@ static void ugdf_emit_probe_json(const ugdf_probe_result_t *res, FILE *fp) {
     fprintf(fp, "  \"backendId\": %u,\n", (unsigned int)res->backend_id);
     fprintf(fp, "  \"available\": %s,\n", res->available ? "true" : "false");
     fprintf(fp, "  \"isHardwareCodec\": %s,\n", res->is_hardware_codec ? "true" : "false");
+#if defined(_WIN32)
+    fprintf(fp, "  \"sessionInitialized\": %s,\n", res->session_initialized ? "true" : "false");
+    fprintf(fp, "  \"mfStartupHr\": \"0x%08lx\",\n", (unsigned long)res->mf_startup_hr);
+#elif defined(__linux__)
+    fprintf(fp, "  \"avcodecVersion\": %u,\n", res->avcodec_version);
+#endif
 
     fputs("  \"primaryLibrary\": ", fp);
     if (res->primary_library != NULL) {
@@ -227,6 +245,8 @@ static void ugdf_run_probe(ugdf_probe_result_t *res) {
     };
 
     res->platform = "windows";
+    res->session_initialized = false;
+    res->mf_startup_hr = 0x80004005u; /* E_FAIL if MFStartup is not invoked */
     res->library_count = 2u;
     ugdf_probe_symbols(&res->libraries[0], "mfplat.dll",
                        mfplat_libs, sizeof(mfplat_libs) / sizeof(mfplat_libs[0]),
@@ -236,14 +256,38 @@ static void ugdf_run_probe(ugdf_probe_result_t *res) {
                        mf_syms, sizeof(mf_syms) / sizeof(mf_syms[0]));
 
     if (res->libraries[0].loaded && res->libraries[0].symbols_found > 0u) {
+        typedef HRESULT (WINAPI *ugdf_mfstartup_fn)(ULONG version, DWORD dwFlags);
+        typedef HRESULT (WINAPI *ugdf_mfshutdown_fn)(void);
+        ugdf_dynlib_t mfplat = ugdf_lib_open(res->libraries[0].name);
+        if (mfplat != NULL) {
+            FARPROC raw_startup = ugdf_lib_get_symbol(mfplat, "MFStartup");
+            FARPROC raw_shutdown = ugdf_lib_get_symbol(mfplat, "MFShutdown");
+            if (raw_startup != NULL && raw_shutdown != NULL) {
+                ugdf_mfstartup_fn mf_startup = NULL;
+                ugdf_mfshutdown_fn mf_shutdown = NULL;
+                if (sizeof(mf_startup) == sizeof(raw_startup) &&
+                    sizeof(mf_shutdown) == sizeof(raw_shutdown)) {
+                    memcpy(&mf_startup, &raw_startup, sizeof(mf_startup));
+                    memcpy(&mf_shutdown, &raw_shutdown, sizeof(mf_shutdown));
+                    HRESULT hr = mf_startup(0x00020070u /* MF_VERSION */, 1u /* MFSTARTUP_LITE */);
+                    res->mf_startup_hr = (uint32_t)hr;
+                    if (SUCCEEDED(hr)) {
+                        res->session_initialized = true;
+                        (void)mf_shutdown();
+                    }
+                }
+            }
+            ugdf_lib_close(mfplat);
+        }
+
         res->backend = "media-foundation";
         res->backend_id = UGDF_BACKEND_MEDIAFOUNDATION;
         res->available = true;
         res->primary_library = res->libraries[0].name;
         res->is_hardware_codec = false;
-        res->notes =
-            "Probed Media Foundation runtime DLLs only; hardware MFT activation is "
-            "not verified without opening a live decoder session.";
+        res->notes = res->session_initialized
+            ? "Verified Media Foundation runtime session via MFStartup(MF_VERSION, MFSTARTUP_LITE)/MFShutdown; hardware MFT activation is not verified without opening a live decoder session."
+            : "Probed Media Foundation runtime DLLs, but MFStartup session probe failed; hardware MFT activation is not verified.";
     } else {
         res->notes = "Windows Media Foundation runtime (mfplat.dll) unavailable.";
     }
@@ -305,6 +349,7 @@ static void ugdf_run_probe(ugdf_probe_result_t *res) {
     };
 
     res->platform = "linux";
+    res->avcodec_version = 0u;
     res->library_count = 2u;
     ugdf_probe_symbols(&res->libraries[0], "libavcodec.so",
                        avcodec_libs, sizeof(avcodec_libs) / sizeof(avcodec_libs[0]),
@@ -314,14 +359,28 @@ static void ugdf_run_probe(ugdf_probe_result_t *res) {
                        avutil_syms, sizeof(avutil_syms) / sizeof(avutil_syms[0]));
 
     if (res->libraries[0].loaded && res->libraries[0].symbols_found > 0u) {
+        typedef unsigned int (*ugdf_avcodec_version_fn)(void);
+        ugdf_dynlib_t avcodec = ugdf_lib_open(res->libraries[0].name);
+        if (avcodec != NULL) {
+            void *raw_ver = ugdf_lib_get_symbol(avcodec, "avcodec_version");
+            if (raw_ver != NULL) {
+                ugdf_avcodec_version_fn fn_ver = NULL;
+                if (sizeof(fn_ver) == sizeof(raw_ver)) {
+                    memcpy(&fn_ver, &raw_ver, sizeof(fn_ver));
+                    res->avcodec_version = fn_ver();
+                }
+            }
+            ugdf_lib_close(avcodec);
+        }
+
         res->backend = "ffmpeg-vaapi";
         res->backend_id = UGDF_BACKEND_FFMPEG_VAAPI;
         res->available = true;
         res->primary_library = res->libraries[0].name;
         res->is_hardware_codec = false;
-        res->notes =
-            "Probed FFmpeg libavcodec/libavutil symbols only; VAAPI hardware decode "
-            "is not verified without opening an AVHWDeviceContext.";
+        res->notes = res->avcodec_version > 0u
+            ? "Probed FFmpeg libavcodec/libavutil and called avcodec_version(); VAAPI hardware decode is not verified without opening an AVHWDeviceContext."
+            : "Probed FFmpeg libavcodec/libavutil symbols only; VAAPI hardware decode is not verified without opening an AVHWDeviceContext.";
     } else {
         res->notes = "FFmpeg libavcodec shared library unavailable.";
     }

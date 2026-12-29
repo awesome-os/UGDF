@@ -24,6 +24,9 @@ interface ProbeOutput {
   backendId: number;
   available: boolean;
   isHardwareCodec: boolean;
+  sessionInitialized?: boolean;
+  mfStartupHr?: string;
+  avcodecVersion?: number;
   primaryLibrary: string | null;
   codecs: string[];
   libraries: ProbeLibrary[];
@@ -65,6 +68,15 @@ test("ugdf_video_codec_loader --selftest emits valid honest probe JSON", () => {
   assert.equal(parsed.isHardwareCodec, false);
   assert.ok(Array.isArray(parsed.libraries));
   assert.equal(typeof parsed.notes, "string");
+
+  if (parsed.platform === "windows") {
+    assert.equal(typeof parsed.sessionInitialized, "boolean");
+    assert.match(parsed.mfStartupHr ?? "", /^0x[0-9a-f]{8}$/i);
+  } else if (parsed.platform === "linux") {
+    assert.equal(typeof parsed.avcodecVersion, "number");
+    assert.ok(Number.isInteger(parsed.avcodecVersion));
+    assert.ok((parsed.avcodecVersion ?? -1) >= 0);
+  }
 
   if (!parsed.available) {
     assert.equal(parsed.backend, "none");
