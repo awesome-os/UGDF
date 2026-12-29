@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.awesome-os.ugdf",
   "name": "Awesome-OS UGDF/1.0",
-  "version": "0.0.0-t60bf55eb.a324f024.408cf188.0",
+  "version": "0.0.0-t60bf55eb.a324f024.6ebcd7f7.0",
   "releaseUrl": "https://github.com/awesome-os/UGDF/releases/tag/v0.1.0",
   "provides": [
     "ugdf.wire.v1",
@@ -13,6 +13,6 @@
   "triplet": {
     "abi": "60bf55eb",
     "signature": "a324f024",
-    "impl": "408cf188"
+    "impl": "6ebcd7f7"
   }
 }
