@@ -417,13 +417,31 @@ static void ugdf_run_probe(ugdf_probe_result_t *res) {
     res->mf_startup_hr = 0x80004005u; /* E_FAIL if MFStartup is not invoked */
     res->hw_h264_decoders = 0u;
     res->hw_hevc_decoders = 0u;
-    res->library_count = 2u;
+    res->library_count = 4u;
     ugdf_probe_symbols(&res->libraries[0], "mfplat.dll",
                        mfplat_libs, sizeof(mfplat_libs) / sizeof(mfplat_libs[0]),
                        mfplat_syms, sizeof(mfplat_syms) / sizeof(mfplat_syms[0]));
     ugdf_probe_symbols(&res->libraries[1], "mf.dll",
                        mf_libs, sizeof(mf_libs) / sizeof(mf_libs[0]),
                        mf_syms, sizeof(mf_syms) / sizeof(mf_syms[0]));
+    static const char *const nvcuvid_libs[] = { "nvcuvid.dll" };
+    static const char *const nvcuvid_syms[] = {
+        "cuvidGetDecoderCaps",
+        "cuvidCreateDecoder",
+        "cuvidDecodePicture",
+        "cuvidDestroyDecoder"
+    };
+    static const char *const nvenc_libs[] = { "nvEncodeAPI64.dll" };
+    static const char *const nvenc_syms[] = {
+        "NvEncodeAPIGetMaxSupportedVersion",
+        "NvEncodeAPICreateInstance"
+    };
+    ugdf_probe_symbols(&res->libraries[2], "nvcuvid.dll",
+                       nvcuvid_libs, sizeof(nvcuvid_libs) / sizeof(nvcuvid_libs[0]),
+                       nvcuvid_syms, sizeof(nvcuvid_syms) / sizeof(nvcuvid_syms[0]));
+    ugdf_probe_symbols(&res->libraries[3], "nvEncodeAPI64.dll",
+                       nvenc_libs, sizeof(nvenc_libs) / sizeof(nvenc_libs[0]),
+                       nvenc_syms, sizeof(nvenc_syms) / sizeof(nvenc_syms[0]));
 
     if (res->libraries[0].loaded && res->libraries[0].symbols_found > 0u) {
         typedef struct ugdf_mft_register_type_info_s {
@@ -502,7 +520,7 @@ static void ugdf_run_probe(ugdf_probe_result_t *res) {
                         memcpy(&mft_enum, &raw_enum, sizeof(mft_enum));
                         memcpy(&co_free, &raw_free, sizeof(co_free));
 
-                        const UINT32 hw_flags = 0x00000004u | 0x00000040u; /* MFT_ENUM_FLAG_HARDWARE | SORTANDFILTER */
+                        const UINT32 hw_flags = 0x00000004u | 0x00000002u | 0x00000040u; /* MFT_ENUM_FLAG_HARDWARE | ASYNCMFT | SORTANDFILTER */
                         ugdf_mft_register_type_info_t h264_in = { kMfMediaTypeVideo, kMfVideoFormatH264 };
                         ugdf_mft_register_type_info_t hevc_in = { kMfMediaTypeVideo, kMfVideoFormatHevc };
                         void **acts = NULL;
