@@ -94,10 +94,17 @@ test("ugdf_video_codec_loader --selftest emits valid honest probe JSON", () => {
           (parsed.nvdecH264Supported === true || parsed.nvdecHevcSupported === true)),
     );
   } else if (parsed.platform === "linux") {
-    assert.equal(parsed.isHardwareCodec, false);
     assert.equal(typeof parsed.avcodecVersion, "number");
     assert.ok(Number.isInteger(parsed.avcodecVersion));
     assert.ok((parsed.avcodecVersion ?? -1) >= 0);
+    assert.equal(typeof parsed.cudaCtxVerified, "boolean");
+    assert.equal(typeof parsed.nvdecH264Supported, "boolean");
+    assert.equal(typeof parsed.nvdecHevcSupported, "boolean");
+    assert.equal(
+      parsed.isHardwareCodec,
+      parsed.cudaCtxVerified === true &&
+        (parsed.nvdecH264Supported === true || parsed.nvdecHevcSupported === true),
+    );
   } else {
     assert.equal(parsed.isHardwareCodec, false);
   }

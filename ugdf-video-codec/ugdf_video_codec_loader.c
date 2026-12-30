@@ -104,6 +104,12 @@ typedef struct ugdf_probe_result_s {
     bool              nvdec_hevc_supported;
 #elif defined(__linux__)
     unsigned int      avcodec_version;
+    bool              cuda_ctx_verified;
+    char              cuda_device_name[128];
+    uint32_t          nvenc_max_major;
+    uint32_t          nvenc_max_minor;
+    bool              nvdec_h264_supported;
+    bool              nvdec_hevc_supported;
 #endif
     const char       *primary_library;
     size_t            library_count;
@@ -206,6 +212,19 @@ static void ugdf_emit_probe_json(const ugdf_probe_result_t *res, FILE *fp) {
     fprintf(fp, "  \"nvdecHevcSupported\": %s,\n", res->nvdec_hevc_supported ? "true" : "false");
 #elif defined(__linux__)
     fprintf(fp, "  \"avcodecVersion\": %u,\n", res->avcodec_version);
+    fprintf(fp, "  \"cudaCtxVerified\": %s,\n", res->cuda_ctx_verified ? "true" : "false");
+    fputs("  \"cudaDeviceName\": ", fp);
+    if (res->cuda_device_name[0] != '\0') {
+        ugdf_json_escape(res->cuda_device_name, fp);
+    } else {
+        fputs("null", fp);
+    }
+    fputs(",\n", fp);
+    fprintf(fp, "  \"nvencApiVersion\": \"%u.%u\",\n",
+            (unsigned int)res->nvenc_max_major,
+            (unsigned int)res->nvenc_max_minor);
+    fprintf(fp, "  \"nvdecH264Supported\": %s,\n", res->nvdec_h264_supported ? "true" : "false");
+    fprintf(fp, "  \"nvdecHevcSupported\": %s,\n", res->nvdec_hevc_supported ? "true" : "false");
 #endif
 
     fputs("  \"primaryLibrary\": ", fp);
@@ -770,7 +789,7 @@ static void ugdf_run_probe(ugdf_probe_result_t *res) {
 
     res->platform = "linux";
     res->avcodec_version = 0u;
-    res->library_count = 2u;
+    res->library_count = 4u;
     ugdf_probe_symbols(&res->libraries[0], "libavcodec.so",
                        avcodec_libs, sizeof(avcodec_libs) / sizeof(avcodec_libs[0]),
                        avcodec_syms, sizeof(avcodec_syms) / sizeof(avcodec_syms[0]));
@@ -778,7 +797,149 @@ static void ugdf_run_probe(ugdf_probe_result_t *res) {
                        avutil_libs, sizeof(avutil_libs) / sizeof(avutil_libs[0]),
                        avutil_syms, sizeof(avutil_syms) / sizeof(avutil_syms[0]));
 
-    if (res->libraries[0].loaded && res->libraries[0].symbols_found > 0u) {
+    static const char *const linux_nvcuvid_libs[] = {
+        "libnvcuvid.so.1",
+        "libnvcuvid.so",
+        "/usr/lib/wsl/lib/libnvcuvid.so.1"
+    };
+    static const char *const linux_nvcuvid_syms[] = {
+        "cuvidGetDecoderCaps",
+        "cuvidCreateDecoder",
+        "cuvidDecodePicture",
+        "cuvidDestroyDecoder"
+    };
+    static const char *const linux_nvenc_libs[] = {
+        "libnvidia-encode.so.1",
+        "libnvidia-encode.so",
+        "/usr/lib/wsl/lib/libnvidia-encode.so.1"
+    };
+    static const char *const linux_nvenc_syms[] = {
+        "NvEncodeAPIGetMaxSupportedVersion",
+        "NvEncodeAPICreateInstance"
+    };
+    ugdf_probe_symbols(&res->libraries[2], "libnvcuvid.so.1",
+                       linux_nvcuvid_libs, sizeof(linux_nvcuvid_libs) / sizeof(linux_nvcuvid_libs[0]),
+                       linux_nvcuvid_syms, sizeof(linux_nvcuvid_syms) / sizeof(linux_nvcuvid_syms[0]));
+    ugdf_probe_symbols(&res->libraries[3], "libnvidia-encode.so.1",
+                       linux_nvenc_libs, sizeof(linux_nvenc_libs) / sizeof(linux_nvenc_libs[0]),
+                       linux_nvenc_syms, sizeof(linux_nvenc_syms) / sizeof(linux_nvenc_syms[0]));
+
+    if (res->libraries[3].loaded) {
+        ugdf_dynlib_t nvenc = ugdf_lib_open(res->libraries[3].name);
+        if (nvenc != NULL) {
+            void *raw_ver = ugdf_lib_get_symbol(nvenc, "NvEncodeAPIGetMaxSupportedVersion");
+            if (raw_ver != NULL) {
+                typedef int (*ugdf_nvenc_max_ver_fn)(uint32_t *version);
+                ugdf_nvenc_max_ver_fn fn_ver = NULL;
+                uint32_t ver = 0u;
+                memcpy(&fn_ver, &raw_ver, sizeof(fn_ver));
+                if (fn_ver(&ver) == 0 && ver > 0u) {
+                    res->nvenc_max_major = (ver >> 4u) & 0x0FFFFFFFu;
+                    res->nvenc_max_minor = ver & 0x0Fu;
+                }
+            }
+            ugdf_lib_close(nvenc);
+        }
+    }
+
+    if (res->libraries[2].loaded) {
+        ugdf_dynlib_t nvcuda = ugdf_lib_open("libcuda.so.1");
+        if (nvcuda == NULL) {
+            nvcuda = ugdf_lib_open("/usr/lib/wsl/lib/libcuda.so.1");
+        }
+        ugdf_dynlib_t nvcuvid = ugdf_lib_open(res->libraries[2].name);
+        if (nvcuda != NULL && nvcuvid != NULL) {
+            typedef int (*ugdf_cu_init_fn)(unsigned int flags);
+            typedef int (*ugdf_cu_dev_count_fn)(int *count);
+            typedef int (*ugdf_cu_dev_get_fn)(int *dev, int ordinal);
+            typedef int (*ugdf_cu_dev_name_fn)(char *name, int len, int dev);
+            typedef int (*ugdf_cu_ctx_create_fn)(void **pctx, unsigned int flags, int dev);
+            typedef int (*ugdf_cu_ctx_destroy_fn)(void *ctx);
+            typedef struct ugdf_linux_cuvid_caps_s {
+                int            eCodecType;
+                int            eChromaFormat;
+                unsigned int   nBitDepthMinus8;
+                unsigned int   reserved1[3];
+                unsigned char  bIsSupported;
+                unsigned char  nNumNVDECs;
+                unsigned short nOutputFormatMask;
+                unsigned int   nMaxWidth;
+                unsigned int   nMaxHeight;
+                unsigned int   nMaxMBCount;
+                unsigned short nMinWidth;
+                unsigned short nMinHeight;
+                unsigned char  bIsHistogramSupported;
+                unsigned char  nCounterBitDepth;
+                unsigned short nMaxHistogramBins;
+                unsigned int   reserved3[10];
+            } ugdf_linux_cuvid_caps_t;
+            typedef int (*ugdf_cuvid_caps_fn)(ugdf_linux_cuvid_caps_t *pdc);
+
+            void *raw_init = ugdf_lib_get_symbol(nvcuda, "cuInit");
+            void *raw_cnt = ugdf_lib_get_symbol(nvcuda, "cuDeviceGetCount");
+            void *raw_get = ugdf_lib_get_symbol(nvcuda, "cuDeviceGet");
+            void *raw_name = ugdf_lib_get_symbol(nvcuda, "cuDeviceGetName");
+            void *raw_ctx_c = ugdf_lib_get_symbol(nvcuda, "cuCtxCreate_v2");
+            void *raw_ctx_d = ugdf_lib_get_symbol(nvcuda, "cuCtxDestroy_v2");
+            void *raw_caps = ugdf_lib_get_symbol(nvcuvid, "cuvidGetDecoderCaps");
+
+            if (raw_init && raw_cnt && raw_get && raw_name && raw_ctx_c && raw_ctx_d && raw_caps) {
+                ugdf_cu_init_fn cu_init = NULL;
+                ugdf_cu_dev_count_fn cu_cnt = NULL;
+                ugdf_cu_dev_get_fn cu_get = NULL;
+                ugdf_cu_dev_name_fn cu_name = NULL;
+                ugdf_cu_ctx_create_fn cu_ctx_c = NULL;
+                ugdf_cu_ctx_destroy_fn cu_ctx_d = NULL;
+                ugdf_cuvid_caps_fn cuvid_caps = NULL;
+                memcpy(&cu_init, &raw_init, sizeof(cu_init));
+                memcpy(&cu_cnt, &raw_cnt, sizeof(cu_cnt));
+                memcpy(&cu_get, &raw_get, sizeof(cu_get));
+                memcpy(&cu_name, &raw_name, sizeof(cu_name));
+                memcpy(&cu_ctx_c, &raw_ctx_c, sizeof(cu_ctx_c));
+                memcpy(&cu_ctx_d, &raw_ctx_d, sizeof(cu_ctx_d));
+                memcpy(&cuvid_caps, &raw_caps, sizeof(cuvid_caps));
+
+                int dev_count = 0;
+                int dev = 0;
+                void *ctx = NULL;
+                if (cu_init(0u) == 0 && cu_cnt(&dev_count) == 0 && dev_count > 0 &&
+                    cu_get(&dev, 0) == 0 &&
+                    cu_name(res->cuda_device_name, (int)sizeof(res->cuda_device_name), dev) == 0 &&
+                    cu_ctx_c(&ctx, 0u, dev) == 0 && ctx != NULL) {
+                    res->cuda_ctx_verified = true;
+
+                    ugdf_linux_cuvid_caps_t h264_caps;
+                    memset(&h264_caps, 0, sizeof(h264_caps));
+                    h264_caps.eCodecType = 4; /* cudaVideoCodec_H264 */
+                    h264_caps.eChromaFormat = 1; /* cudaVideoChromaFormat_420 */
+                    if (cuvid_caps(&h264_caps) == 0 && h264_caps.bIsSupported != 0u) {
+                        res->nvdec_h264_supported = true;
+                    }
+
+                    ugdf_linux_cuvid_caps_t hevc_caps;
+                    memset(&hevc_caps, 0, sizeof(hevc_caps));
+                    hevc_caps.eCodecType = 8; /* cudaVideoCodec_HEVC */
+                    hevc_caps.eChromaFormat = 1; /* cudaVideoChromaFormat_420 */
+                    if (cuvid_caps(&hevc_caps) == 0 && hevc_caps.bIsSupported != 0u) {
+                        res->nvdec_hevc_supported = true;
+                    }
+
+                    (void)cu_ctx_d(ctx);
+                }
+            }
+        }
+        ugdf_lib_close(nvcuvid);
+        ugdf_lib_close(nvcuda);
+    }
+
+    if (res->cuda_ctx_verified && (res->nvdec_h264_supported || res->nvdec_hevc_supported)) {
+        res->backend = "nvdec-nvenc";
+        res->backend_id = UGDF_BACKEND_FFMPEG_VAAPI;
+        res->available = true;
+        res->primary_library = res->libraries[2].name;
+        res->is_hardware_codec = true;
+        res->notes = "Verified live CUDA context + NVDEC H.264/HEVC hardware decoder capabilities on Linux/WSL2 via cuCtxCreate_v2 + cuvidGetDecoderCaps.";
+    } else if (res->libraries[0].loaded && res->libraries[0].symbols_found > 0u) {
         typedef unsigned int (*ugdf_avcodec_version_fn)(void);
         ugdf_dynlib_t avcodec = ugdf_lib_open(res->libraries[0].name);
         if (avcodec != NULL) {
@@ -802,7 +963,7 @@ static void ugdf_run_probe(ugdf_probe_result_t *res) {
             ? "Probed FFmpeg libavcodec/libavutil and called avcodec_version(); VAAPI hardware decode is not verified without opening an AVHWDeviceContext."
             : "Probed FFmpeg libavcodec/libavutil symbols only; VAAPI hardware decode is not verified without opening an AVHWDeviceContext.";
     } else {
-        res->notes = "FFmpeg libavcodec shared library unavailable.";
+        res->notes = "FFmpeg libavcodec and CUDA/NVDEC shared libraries unavailable.";
     }
 
 #else
