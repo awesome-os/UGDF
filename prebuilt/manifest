@@ -1,12 +1,12 @@
 # Release OCI layers for awesome-os/UGDF (data-only, SHA-256 pinned)
-# Auto-maintained via SemVer-Triplet Algebra: 0.0.0-t60bf55eb.a324f024.fb09f799.0
+# Auto-maintained via SemVer-Triplet Algebra: 0.0.0-t60bf55eb.a324f024.489ed12b.0
 abi=60bf55eb
 signature=a324f024
-impl=fb09f799
-version=0.0.0-t60bf55eb.a324f024.fb09f799.0
-release=https://github.com/awesome-os/UGDF/releases/download/v0.0.0-t60bf55eb.a324f024.fb09f799.0
-source_commit=57f790e5f3fb0103d6dd93d54e77919c8ed845eba508ebecfa498a09c27ed812
-win32_x86_64=cd198deaa7cd862f6b8ed082738710b085deed293a50a26781f798898f6cf4d4
-linux_x86_64=cd198deaa7cd862f6b8ed082738710b085deed293a50a26781f798898f6cf4d4
-linux_aarch64=cd198deaa7cd862f6b8ed082738710b085deed293a50a26781f798898f6cf4d4
-darwin_arm64=cd198deaa7cd862f6b8ed082738710b085deed293a50a26781f798898f6cf4d4
+impl=489ed12b
+version=0.0.0-t60bf55eb.a324f024.489ed12b.0
+release=https://github.com/awesome-os/UGDF/releases/download/v0.0.0-t60bf55eb.a324f024.489ed12b.0
+source_commit=e1a1e17a4206acf71171bc217efdaf4c88641275667ace095bfd30429bc63bc1
+win32_x86_64=7cbbb9a6ceb6ad940a848d5382b46926b507ed1b22a25230f4e9666d3330dec3
+linux_x86_64=7cbbb9a6ceb6ad940a848d5382b46926b507ed1b22a25230f4e9666d3330dec3
+linux_aarch64=7cbbb9a6ceb6ad940a848d5382b46926b507ed1b22a25230f4e9666d3330dec3
+darwin_arm64=7cbbb9a6ceb6ad940a848d5382b46926b507ed1b22a25230f4e9666d3330dec3
