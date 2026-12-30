@@ -29,6 +29,11 @@ interface ProbeOutput {
   mfStartupHr?: string;
   hwH264Decoders?: number;
   hwHevcDecoders?: number;
+  cudaCtxVerified?: boolean;
+  cudaDeviceName?: string | null;
+  nvencApiVersion?: string;
+  nvdecH264Supported?: boolean;
+  nvdecHevcSupported?: boolean;
   avcodecVersion?: number;
   primaryLibrary: string | null;
   codecs: string[];
@@ -78,9 +83,15 @@ test("ugdf_video_codec_loader --selftest emits valid honest probe JSON", () => {
     assert.match(parsed.mfStartupHr ?? "", /^0x[0-9a-f]{8}$/i);
     assert.equal(typeof parsed.hwH264Decoders, "number");
     assert.equal(typeof parsed.hwHevcDecoders, "number");
+    assert.equal(typeof parsed.cudaCtxVerified, "boolean");
+    assert.equal(typeof parsed.nvdecH264Supported, "boolean");
+    assert.equal(typeof parsed.nvdecHevcSupported, "boolean");
     assert.equal(
       parsed.isHardwareCodec,
-      (parsed.hwH264Decoders ?? 0) > 0 || (parsed.hwHevcDecoders ?? 0) > 0,
+      (parsed.hwH264Decoders ?? 0) > 0 ||
+        (parsed.hwHevcDecoders ?? 0) > 0 ||
+        (parsed.cudaCtxVerified === true &&
+          (parsed.nvdecH264Supported === true || parsed.nvdecHevcSupported === true)),
     );
   } else if (parsed.platform === "linux") {
     assert.equal(parsed.isHardwareCodec, false);

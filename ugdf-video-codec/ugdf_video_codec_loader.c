@@ -96,6 +96,12 @@ typedef struct ugdf_probe_result_s {
     uint32_t          mf_startup_hr;
     uint32_t          hw_h264_decoders;
     uint32_t          hw_hevc_decoders;
+    bool              cuda_ctx_verified;
+    char              cuda_device_name[128];
+    uint32_t          nvenc_max_major;
+    uint32_t          nvenc_max_minor;
+    bool              nvdec_h264_supported;
+    bool              nvdec_hevc_supported;
 #elif defined(__linux__)
     unsigned int      avcodec_version;
 #endif
@@ -185,6 +191,19 @@ static void ugdf_emit_probe_json(const ugdf_probe_result_t *res, FILE *fp) {
     fprintf(fp, "  \"mfStartupHr\": \"0x%08lx\",\n", (unsigned long)res->mf_startup_hr);
     fprintf(fp, "  \"hwH264Decoders\": %u,\n", (unsigned int)res->hw_h264_decoders);
     fprintf(fp, "  \"hwHevcDecoders\": %u,\n", (unsigned int)res->hw_hevc_decoders);
+    fprintf(fp, "  \"cudaCtxVerified\": %s,\n", res->cuda_ctx_verified ? "true" : "false");
+    fputs("  \"cudaDeviceName\": ", fp);
+    if (res->cuda_device_name[0] != '\0') {
+        ugdf_json_escape(res->cuda_device_name, fp);
+    } else {
+        fputs("null", fp);
+    }
+    fputs(",\n", fp);
+    fprintf(fp, "  \"nvencApiVersion\": \"%u.%u\",\n",
+            (unsigned int)res->nvenc_max_major,
+            (unsigned int)res->nvenc_max_minor);
+    fprintf(fp, "  \"nvdecH264Supported\": %s,\n", res->nvdec_h264_supported ? "true" : "false");
+    fprintf(fp, "  \"nvdecHevcSupported\": %s,\n", res->nvdec_hevc_supported ? "true" : "false");
 #elif defined(__linux__)
     fprintf(fp, "  \"avcodecVersion\": %u,\n", res->avcodec_version);
 #endif
@@ -569,12 +588,126 @@ static void ugdf_run_probe(ugdf_probe_result_t *res) {
         res->backend_id = UGDF_BACKEND_MEDIAFOUNDATION;
         res->available = true;
         res->primary_library = res->libraries[0].name;
-        res->is_hardware_codec = (res->hw_h264_decoders > 0u || res->hw_hevc_decoders > 0u);
-        res->notes = res->is_hardware_codec
-            ? "Verified live Media Foundation hardware video decoder MFTs via MFStartup + MFTEnumEx(MFT_ENUM_FLAG_HARDWARE)."
-            : (res->session_initialized
-                ? "Verified Media Foundation runtime session via MFStartup/MFShutdown; zero hardware H.264/HEVC MFTs enumerated."
-                : "Probed Media Foundation runtime DLLs, but MFStartup session probe failed.");
+
+        /* Live CUDA/NVDEC/NVENC hardware capability probe (zero SDK headers). */
+        if (res->libraries[3].loaded) {
+            ugdf_dynlib_t nvenc = ugdf_lib_open("nvEncodeAPI64.dll");
+            if (nvenc != NULL) {
+                FARPROC raw_ver = ugdf_lib_get_symbol(nvenc, "NvEncodeAPIGetMaxSupportedVersion");
+                if (raw_ver != NULL) {
+                    typedef int (WINAPI *ugdf_nvenc_max_ver_fn)(uint32_t *version);
+                    ugdf_nvenc_max_ver_fn fn_ver = NULL;
+                    uint32_t ver = 0u;
+                    memcpy(&fn_ver, &raw_ver, sizeof(fn_ver));
+                    if (fn_ver(&ver) == 0 && ver > 0u) {
+                        res->nvenc_max_major = (ver >> 4u) & 0x0FFFFFFFu;
+                        res->nvenc_max_minor = ver & 0x0Fu;
+                    }
+                }
+                ugdf_lib_close(nvenc);
+            }
+        }
+
+        if (res->libraries[2].loaded) {
+            ugdf_dynlib_t nvcuda = ugdf_lib_open("nvcuda.dll");
+            ugdf_dynlib_t nvcuvid = ugdf_lib_open("nvcuvid.dll");
+            if (nvcuda != NULL && nvcuvid != NULL) {
+                typedef int (WINAPI *ugdf_cu_init_fn)(unsigned int flags);
+                typedef int (WINAPI *ugdf_cu_dev_count_fn)(int *count);
+                typedef int (WINAPI *ugdf_cu_dev_get_fn)(int *dev, int ordinal);
+                typedef int (WINAPI *ugdf_cu_dev_name_fn)(char *name, int len, int dev);
+                typedef int (WINAPI *ugdf_cu_ctx_create_fn)(void **pctx, unsigned int flags, int dev);
+                typedef int (WINAPI *ugdf_cu_ctx_destroy_fn)(void *ctx);
+                typedef struct ugdf_cuvid_dec_caps_s {
+                    int           eCodecType;       /* 4 = H264, 8 = HEVC */
+                    int           eChromaFormat;    /* 1 = YUV420 */
+                    unsigned int  nBitDepthMinus8;
+                    unsigned int  reserved1[3];
+                    unsigned char bIsSupported;
+                    unsigned char nNumNVDECs;
+                    unsigned short nOutputFormatMask;
+                    unsigned int  nMaxWidth;
+                    unsigned int  nMaxHeight;
+                    unsigned int  nMaxMBCount;
+                    unsigned short nMinWidth;
+                    unsigned short nMinHeight;
+                    unsigned char bIsHistogramSupported;
+                    unsigned char nCounterBitDepth;
+                    unsigned short nMaxHistogramBins;
+                    unsigned int  reserved3[10];
+                } ugdf_cuvid_dec_caps_t;
+                typedef int (WINAPI *ugdf_cuvid_caps_fn)(ugdf_cuvid_dec_caps_t *pdc);
+
+                FARPROC raw_init = ugdf_lib_get_symbol(nvcuda, "cuInit");
+                FARPROC raw_cnt = ugdf_lib_get_symbol(nvcuda, "cuDeviceGetCount");
+                FARPROC raw_get = ugdf_lib_get_symbol(nvcuda, "cuDeviceGet");
+                FARPROC raw_name = ugdf_lib_get_symbol(nvcuda, "cuDeviceGetName");
+                FARPROC raw_ctx_c = ugdf_lib_get_symbol(nvcuda, "cuCtxCreate_v2");
+                FARPROC raw_ctx_d = ugdf_lib_get_symbol(nvcuda, "cuCtxDestroy_v2");
+                FARPROC raw_caps = ugdf_lib_get_symbol(nvcuvid, "cuvidGetDecoderCaps");
+
+                if (raw_init && raw_cnt && raw_get && raw_name && raw_ctx_c && raw_ctx_d && raw_caps) {
+                    ugdf_cu_init_fn cu_init = NULL;
+                    ugdf_cu_dev_count_fn cu_cnt = NULL;
+                    ugdf_cu_dev_get_fn cu_get = NULL;
+                    ugdf_cu_dev_name_fn cu_name = NULL;
+                    ugdf_cu_ctx_create_fn cu_ctx_c = NULL;
+                    ugdf_cu_ctx_destroy_fn cu_ctx_d = NULL;
+                    ugdf_cuvid_caps_fn cuvid_caps = NULL;
+                    memcpy(&cu_init, &raw_init, sizeof(cu_init));
+                    memcpy(&cu_cnt, &raw_cnt, sizeof(cu_cnt));
+                    memcpy(&cu_get, &raw_get, sizeof(cu_get));
+                    memcpy(&cu_name, &raw_name, sizeof(cu_name));
+                    memcpy(&cu_ctx_c, &raw_ctx_c, sizeof(cu_ctx_c));
+                    memcpy(&cu_ctx_d, &raw_ctx_d, sizeof(cu_ctx_d));
+                    memcpy(&cuvid_caps, &raw_caps, sizeof(cuvid_caps));
+
+                    int dev_count = 0;
+                    int dev = 0;
+                    void *ctx = NULL;
+                    if (cu_init(0u) == 0 && cu_cnt(&dev_count) == 0 && dev_count > 0 &&
+                        cu_get(&dev, 0) == 0 &&
+                        cu_name(res->cuda_device_name, (int)sizeof(res->cuda_device_name), dev) == 0 &&
+                        cu_ctx_c(&ctx, 0u, dev) == 0 && ctx != NULL) {
+                        res->cuda_ctx_verified = true;
+
+                        ugdf_cuvid_dec_caps_t h264_caps;
+                        memset(&h264_caps, 0, sizeof(h264_caps));
+                        h264_caps.eCodecType = 4; /* cudaVideoCodec_H264 */
+                        h264_caps.eChromaFormat = 1; /* cudaVideoChromaFormat_420 */
+                        if (cuvid_caps(&h264_caps) == 0 && h264_caps.bIsSupported != 0u) {
+                            res->nvdec_h264_supported = true;
+                        }
+
+                        ugdf_cuvid_dec_caps_t hevc_caps;
+                        memset(&hevc_caps, 0, sizeof(hevc_caps));
+                        hevc_caps.eCodecType = 8; /* cudaVideoCodec_HEVC */
+                        hevc_caps.eChromaFormat = 1; /* cudaVideoChromaFormat_420 */
+                        if (cuvid_caps(&hevc_caps) == 0 && hevc_caps.bIsSupported != 0u) {
+                            res->nvdec_hevc_supported = true;
+                        }
+
+                        (void)cu_ctx_d(ctx);
+                    }
+                }
+            }
+            ugdf_lib_close(nvcuvid);
+            ugdf_lib_close(nvcuda);
+        }
+
+        res->is_hardware_codec = (res->hw_h264_decoders > 0u || res->hw_hevc_decoders > 0u ||
+                                  (res->cuda_ctx_verified && (res->nvdec_h264_supported || res->nvdec_hevc_supported)));
+        if (res->cuda_ctx_verified && (res->nvdec_h264_supported || res->nvdec_hevc_supported)) {
+            res->backend = "nvdec-nvenc";
+            res->primary_library = "nvcuvid.dll";
+            res->notes = "Verified live CUDA context + NVDEC H.264/HEVC hardware decoder capabilities via cuCtxCreate_v2 + cuvidGetDecoderCaps.";
+        } else {
+            res->notes = res->is_hardware_codec
+                ? "Verified live Media Foundation hardware video decoder MFTs via MFStartup + MFTEnumEx(MFT_ENUM_FLAG_HARDWARE)."
+                : (res->session_initialized
+                    ? "Verified Media Foundation runtime session via MFStartup/MFShutdown; zero hardware H.264/HEVC MFTs enumerated."
+                    : "Probed Media Foundation runtime DLLs, but MFStartup session probe failed.");
+        }
     } else {
         res->notes = "Windows Media Foundation runtime (mfplat.dll) unavailable.";
     }
