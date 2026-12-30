@@ -90,6 +90,7 @@ typedef struct ugdf_probe_result_s {
     ugdf_codec_backend_t backend_id;
     bool              available;
     bool              is_hardware_codec;
+    bool              abi_selftest_passed;
 #if defined(_WIN32)
     bool              session_initialized;
     uint32_t          mf_startup_hr;
@@ -178,6 +179,7 @@ static void ugdf_emit_probe_json(const ugdf_probe_result_t *res, FILE *fp) {
     fprintf(fp, "  \"backendId\": %u,\n", (unsigned int)res->backend_id);
     fprintf(fp, "  \"available\": %s,\n", res->available ? "true" : "false");
     fprintf(fp, "  \"isHardwareCodec\": %s,\n", res->is_hardware_codec ? "true" : "false");
+    fprintf(fp, "  \"abiSelfTestPassed\": %s,\n", res->abi_selftest_passed ? "true" : "false");
 #if defined(_WIN32)
     fprintf(fp, "  \"sessionInitialized\": %s,\n", res->session_initialized ? "true" : "false");
     fprintf(fp, "  \"mfStartupHr\": \"0x%08lx\",\n", (unsigned long)res->mf_startup_hr);
@@ -224,12 +226,174 @@ static void ugdf_emit_probe_json(const ugdf_probe_result_t *res, FILE *fp) {
     fputs("\n}\n", fp);
 }
 
+struct ugdf_video_codec_ctx_s {
+    uint32_t queue_depth;
+    uint32_t queued;
+    uint64_t last_sequence;
+};
+
+static struct ugdf_video_codec_ctx_s g_ugdf_null_ctx;
+
+static ugdf_codec_status_t ugdf_null_create(
+    const ugdf_video_codec_config_t *config,
+    ugdf_video_codec_ctx_t **out_ctx) {
+    if (config == NULL || out_ctx == NULL) {
+        return UGDF_CODEC_ERR_INVALID_ARG;
+    }
+    if (config->abi_version != UGDF_VIDEO_CODEC_ABI_VERSION) {
+        return UGDF_CODEC_ERR_ABI_MISMATCH;
+    }
+    if (config->queue_depth == 0u || config->queue_depth > UGDF_DECODE_QUEUE_MAX) {
+        return UGDF_CODEC_ERR_QUEUE_FULL;
+    }
+    if (config->max_width == 0u || config->max_width > UGDF_VIDEO_MAX_DIM ||
+        config->max_height == 0u || config->max_height > UGDF_VIDEO_MAX_DIM) {
+        return UGDF_CODEC_ERR_INVALID_ARG;
+    }
+    g_ugdf_null_ctx.queue_depth = config->queue_depth;
+    g_ugdf_null_ctx.queued = 0u;
+    g_ugdf_null_ctx.last_sequence = 0u;
+    *out_ctx = &g_ugdf_null_ctx;
+    return UGDF_CODEC_OK;
+}
+
+static void ugdf_null_destroy(ugdf_video_codec_ctx_t *ctx) {
+    if (ctx != NULL) {
+        memset(ctx, 0, sizeof(*ctx));
+    }
+}
+
+static ugdf_codec_status_t ugdf_null_submit(
+    ugdf_video_codec_ctx_t *ctx,
+    const ugdf_video_packet_t *packet) {
+    if (ctx == NULL || packet == NULL || packet->data == NULL || packet->size == 0u) {
+        return UGDF_CODEC_ERR_INVALID_ARG;
+    }
+    if (ctx->queued >= ctx->queue_depth) {
+        return UGDF_CODEC_ERR_QUEUE_FULL;
+    }
+    ctx->queued += 1u;
+    ctx->last_sequence = packet->sequence;
+    return UGDF_CODEC_OK;
+}
+
+static ugdf_codec_status_t ugdf_null_receive(
+    ugdf_video_codec_ctx_t *ctx,
+    ugdf_video_frame_t *out_frame) {
+    if (ctx == NULL || out_frame == NULL) {
+        return UGDF_CODEC_ERR_INVALID_ARG;
+    }
+    memset(out_frame, 0, sizeof(*out_frame));
+    return UGDF_CODEC_NEED_MORE_INPUT;
+}
+
+static void ugdf_null_release(
+    ugdf_video_codec_ctx_t *ctx,
+    ugdf_video_frame_t *frame) {
+    (void)ctx;
+    if (frame != NULL) {
+        memset(frame, 0, sizeof(*frame));
+    }
+}
+
+static ugdf_codec_status_t ugdf_null_flush(ugdf_video_codec_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return UGDF_CODEC_ERR_INVALID_ARG;
+    }
+    ctx->queued = 0u;
+    return UGDF_CODEC_OK;
+}
+
+static bool ugdf_run_abi_selftest(void) {
+    static const ugdf_video_codec_vtable_t vtable = {
+        UGDF_VIDEO_CODEC_ABI_VERSION,
+        UGDF_BACKEND_NONE,
+        "null-selftest",
+        ugdf_null_create,
+        ugdf_null_destroy,
+        ugdf_null_submit,
+        ugdf_null_receive,
+        ugdf_null_release,
+        ugdf_null_flush
+    };
+    ugdf_video_codec_ctx_t *ctx = NULL;
+    ugdf_video_codec_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.abi_version = UGDF_VIDEO_CODEC_ABI_VERSION + 1u;
+    cfg.codec = UGDF_CODEC_H264;
+    cfg.max_width = 1920u;
+    cfg.max_height = 1080u;
+    cfg.queue_depth = UGDF_DECODE_QUEUE_MAX;
+
+    if (vtable.create(&cfg, &ctx) != UGDF_CODEC_ERR_ABI_MISMATCH) {
+        return false;
+    }
+
+    cfg.abi_version = UGDF_VIDEO_CODEC_ABI_VERSION;
+    cfg.queue_depth = UGDF_DECODE_QUEUE_MAX + 1u;
+    if (vtable.create(&cfg, &ctx) != UGDF_CODEC_ERR_QUEUE_FULL) {
+        return false;
+    }
+
+    cfg.queue_depth = UGDF_DECODE_QUEUE_MAX;
+    if (vtable.create(&cfg, &ctx) != UGDF_CODEC_OK || ctx == NULL) {
+        return false;
+    }
+
+    static const uint8_t dummy_au[4] = { 0x00u, 0x00u, 0x00u, 0x01u };
+    for (uint64_t i = 0u; i < UGDF_DECODE_QUEUE_MAX; ++i) {
+        ugdf_video_packet_t pkt;
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.data = dummy_au;
+        pkt.size = sizeof(dummy_au);
+        pkt.pts_ns = (i + 1u) * 16666667u;
+        pkt.sequence = i + 1u;
+        pkt.codec = UGDF_CODEC_H264;
+        pkt.flags = (i == 0u) ? (UGDF_PACKET_FLAG_KEYFRAME | UGDF_PACKET_FLAG_PARAM_SETS) : UGDF_PACKET_FLAG_NONE;
+        if (vtable.submit_packet(ctx, &pkt) != UGDF_CODEC_OK) {
+            vtable.destroy(ctx);
+            return false;
+        }
+    }
+
+    ugdf_video_packet_t overflow_pkt;
+    memset(&overflow_pkt, 0, sizeof(overflow_pkt));
+    overflow_pkt.data = dummy_au;
+    overflow_pkt.size = sizeof(dummy_au);
+    overflow_pkt.sequence = UGDF_DECODE_QUEUE_MAX + 1u;
+    overflow_pkt.codec = UGDF_CODEC_H264;
+    if (vtable.submit_packet(ctx, &overflow_pkt) != UGDF_CODEC_ERR_QUEUE_FULL) {
+        vtable.destroy(ctx);
+        return false;
+    }
+
+    ugdf_video_frame_t frame;
+    if (vtable.receive_frame(ctx, &frame) != UGDF_CODEC_NEED_MORE_INPUT) {
+        vtable.destroy(ctx);
+        return false;
+    }
+    vtable.release_frame(ctx, &frame);
+
+    if (vtable.flush(ctx) != UGDF_CODEC_OK) {
+        vtable.destroy(ctx);
+        return false;
+    }
+    if (vtable.submit_packet(ctx, &overflow_pkt) != UGDF_CODEC_OK) {
+        vtable.destroy(ctx);
+        return false;
+    }
+
+    vtable.destroy(ctx);
+    return true;
+}
+
 static void ugdf_run_probe(ugdf_probe_result_t *res) {
     memset(res, 0, sizeof(*res));
     res->backend = "none";
     res->backend_id = UGDF_BACKEND_NONE;
     res->available = false;
     res->is_hardware_codec = false;
+    res->abi_selftest_passed = ugdf_run_abi_selftest();
     res->primary_library = NULL;
 
 #if defined(_WIN32)

@@ -24,6 +24,7 @@ interface ProbeOutput {
   backendId: number;
   available: boolean;
   isHardwareCodec: boolean;
+  abiSelfTestPassed: boolean;
   sessionInitialized?: boolean;
   mfStartupHr?: string;
   hwH264Decoders?: number;
@@ -68,6 +69,7 @@ test("ugdf_video_codec_loader --selftest emits valid honest probe JSON", () => {
   assert.equal(typeof parsed.backend, "string");
   assert.equal(typeof parsed.available, "boolean");
   assert.equal(typeof parsed.isHardwareCodec, "boolean");
+  assert.equal(parsed.abiSelfTestPassed, true);
   assert.ok(Array.isArray(parsed.libraries));
   assert.equal(typeof parsed.notes, "string");
 
